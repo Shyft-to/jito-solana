@@ -20,10 +20,12 @@ use {
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::{
         blockstore::{
-            Blockstore, BlockstoreInsertionMetrics, PossibleDuplicateShred, handle_duplicate_shred,
+            Blockstore, BlockstoreInsertionMetrics, CompletedDataSetInfo, PossibleDuplicateShred,
+            handle_duplicate_shred,
         },
         blockstore_db::{DBPinnableSlice, WriteBatch},
         blockstore_meta::BlockLocation,
+        live_replay_entries::{LiveReplayMessage, LiveReplaySender, PartialDataSetDecoder},
         shred::{self, ReedSolomonCache, Shred, filter::ShredRecoveryContext},
     },
     solana_measure::measure::Measure,
@@ -33,7 +35,9 @@ use {
     solana_streamer::evicting_sender::EvictingSender,
     std::{
         borrow::Cow,
+        collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
         net::UdpSocket,
+        ops::Range,
         sync::{
             Arc, RwLock,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -171,6 +175,249 @@ fn run_check_duplicate(
         .try_for_each(check_duplicate)
 }
 
+/// How an accepted data shred reached this node, for
+/// `agave_data_set_completion_duration_us`/`agave_data_set_completions_total`.
+/// Ordered so that a data set's label is the maximum over its data shreds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ShredOrigin {
+    Turbine,
+    Repair,
+    /// Rebuilt by erasure recovery from this node's other shreds.
+    Recovered,
+}
+
+impl ShredOrigin {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Turbine => "turbine",
+            Self::Repair => "repair",
+            Self::Recovered => "recovered",
+        }
+    }
+}
+
+/// A small, bounded, in-memory cache of recently-accepted data shred payloads,
+/// keyed by `(slot, index)`. A data set's shreds usually arrive across several
+/// `run_insert` calls, so this lets the call that completes a data set decode
+/// it from memory -- it is the live replay path's only source of content (see
+/// `ledger::live_replay_entries`); there is no RocksDB fallback. It is fed
+/// exclusively with shreds `Blockstore` reports as *accepted* (never
+/// duplicates or conflicts), so a cached payload is always the one stored.
+///
+/// Owned by the single `solWinInsert` thread, so no locking is needed.
+struct ShredPayloadCache {
+    /// Slots currently cached, oldest first; bounds memory regardless of
+    /// per-slot shred counts.
+    slots: VecDeque<Slot>,
+    max_slots: usize,
+    payloads: HashMap<Slot, HashMap<u32, (shred::Payload, ShredOrigin)>>,
+    /// Partial data-set replay state per cached slot; `None` when
+    /// `AGAVE_PARTIAL_DATA_SET_REPLAY` is off.
+    partial: Option<HashMap<Slot, PartialSlotState>>,
+}
+
+/// Partial data-set replay state of one slot.
+#[derive(Default)]
+struct PartialSlotState {
+    /// Indices of cached data shreds that end a data set
+    /// (`DATA_COMPLETE_SHRED`); the next data set starts right after each.
+    data_set_ends: BTreeSet<u32>,
+    /// Decoders of incomplete data sets, by data-set start index.
+    decoders: HashMap<u32, PartialDecoder>,
+    /// The slot's `SlotMeta::first_shred_timestamp` when first seen. It
+    /// changes when the slot is cleared and received again.
+    generation: Option<u64>,
+    /// The slot was cleared and received again: no partial replay for it.
+    disabled: bool,
+}
+
+struct PartialDecoder {
+    decoder: PartialDataSetDecoder,
+    /// When this data set's first leading entries were sent to replay.
+    first_sent: Option<Instant>,
+}
+
+impl ShredPayloadCache {
+    fn new(max_slots: usize, partial_data_set_replay: bool) -> Self {
+        Self {
+            slots: VecDeque::with_capacity(max_slots),
+            max_slots,
+            payloads: HashMap::new(),
+            partial: partial_data_set_replay.then(HashMap::new),
+        }
+    }
+
+    fn partial_data_set_replay(&self) -> bool {
+        self.partial.is_some()
+    }
+
+    fn insert(&mut self, slot: Slot, index: u32, payload: shred::Payload, origin: ShredOrigin) {
+        if !self.payloads.contains_key(&slot) {
+            self.slots.push_back(slot);
+            self.payloads.insert(slot, HashMap::new());
+            while self.slots.len() > self.max_slots {
+                if let Some(oldest) = self.slots.pop_front() {
+                    self.payloads.remove(&oldest);
+                    if let Some(partial) = self.partial.as_mut() {
+                        partial.remove(&oldest);
+                    }
+                }
+            }
+        }
+        if let Some(partial) = self.partial.as_mut()
+            && shred::wire::get_flags(&payload)
+                .is_ok_and(|flags| flags.contains(shred::ShredFlags::DATA_COMPLETE_SHRED))
+        {
+            partial.entry(slot).or_default().data_set_ends.insert(index);
+        }
+        self.payloads
+            .get_mut(&slot)
+            .unwrap()
+            .insert(index, (payload, origin));
+    }
+
+    /// Partial data-set replay for `slot` after an insert call, outside the
+    /// blockstore's insert lock: sends the newly decodable leading entries of
+    /// the slot's incomplete data sets touched by this call's `accepted`
+    /// indices to replay. `completed` are the start indices of the data sets
+    /// this call completed (and sent whole). `generation` is the slot's
+    /// current `SlotMeta::first_shred_timestamp`.
+    fn send_partial_entries(
+        &mut self,
+        slot: Slot,
+        generation: Option<u64>,
+        accepted: &[u32],
+        completed: &[u32],
+        live_replay_sender: &LiveReplaySender,
+    ) {
+        let (Some(partial), Some(slot_payloads)) =
+            (self.partial.as_mut(), self.payloads.get_mut(&slot))
+        else {
+            return;
+        };
+        let Some(generation) = generation else {
+            return;
+        };
+        let state = partial.entry(slot).or_default();
+        let partial_metrics = &solana_metrics::pipeline_metrics::PARTIAL_DATA_SET_TOTAL;
+        match state.generation {
+            None => state.generation = Some(generation),
+            Some(seen) if seen != generation && !state.disabled => {
+                // Cleared and received again: shreds cached before this call
+                // belong to the discarded version. Drop them, and don't replay
+                // this slot's data sets early at all.
+                state.disabled = true;
+                state.decoders.clear();
+                state.data_set_ends.clear();
+                slot_payloads.retain(|index, _| accepted.contains(index));
+                partial_metrics
+                    .with_label_values(&["slot_disabled_after_purge"])
+                    .inc();
+            }
+            Some(_) => (),
+        }
+        if state.disabled {
+            return;
+        }
+
+        for start in completed {
+            if let Some(PartialDecoder {
+                first_sent: Some(first_sent),
+                ..
+            }) = state.decoders.remove(start)
+            {
+                solana_metrics::pipeline_metrics::PARTIAL_DATA_SET_LEAD_US
+                    .observe(first_sent.elapsed().as_micros() as f64);
+            }
+        }
+
+        // Start of the data set each accepted shred belongs to (as far as the
+        // cached data-set ends tell; a walk never crosses a missing end), and
+        // of the data set after each accepted data-set end.
+        let mut starts = BTreeSet::new();
+        for index in accepted {
+            let start = state
+                .data_set_ends
+                .range(..*index)
+                .next_back()
+                .map_or(0, |end| end.saturating_add(1));
+            starts.insert(start);
+            if state.data_set_ends.contains(index) {
+                starts.insert(index.saturating_add(1));
+            }
+        }
+        for start in starts {
+            if completed.contains(&start) {
+                continue;
+            }
+            let entry = state
+                .decoders
+                .entry(start)
+                .or_insert_with(|| PartialDecoder {
+                    decoder: PartialDataSetDecoder::new(start),
+                    first_sent: None,
+                });
+            if entry.decoder.is_stopped() {
+                continue;
+            }
+            loop {
+                let index = entry.decoder.next_index();
+                // The data set's last shred completes it; it is replayed whole.
+                if state.data_set_ends.contains(&index) {
+                    break;
+                }
+                let Some((payload, _)) = slot_payloads.get(&index) else {
+                    break;
+                };
+                if !entry.decoder.append(payload) {
+                    break;
+                }
+            }
+            if let Some((first_entry, entries)) = entry.decoder.take_new_entries() {
+                partial_metrics.with_label_values(&["chunk_sent"]).inc();
+                partial_metrics
+                    .with_label_values(&["entries_sent"])
+                    .inc_by(entries.len() as u64);
+                entry.first_sent.get_or_insert_with(Instant::now);
+                let _ = live_replay_sender.send(LiveReplayMessage::PartialEntries {
+                    slot,
+                    start,
+                    generation,
+                    first_entry,
+                    entries,
+                });
+            }
+            if entry.decoder.is_stopped() {
+                partial_metrics
+                    .with_label_values(&["decoder_stopped"])
+                    .inc();
+            }
+        }
+    }
+
+    /// Returns the raw wire bytes for `indices.start..indices.end`, in index
+    /// order, only if every one of them is present in the cache for `slot`,
+    /// together with the data set's origin (the maximum over its shreds).
+    /// `Payload`'s inner `Bytes` makes this a refcount bump per shred.
+    fn get_contiguous(
+        &self,
+        slot: Slot,
+        indices: &Range<u32>,
+    ) -> Option<(Vec<shred::Payload>, ShredOrigin)> {
+        let slot_payloads = self.payloads.get(&slot)?;
+        let mut origin = ShredOrigin::Turbine;
+        let payloads = indices
+            .clone()
+            .map(|index| {
+                let (payload, shred_origin) = slot_payloads.get(&index)?;
+                origin = origin.max(*shred_origin);
+                Some(payload.clone())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((payloads, origin))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_insert<'db, F>(
     thread_pool: &ThreadPool,
@@ -183,6 +430,8 @@ fn run_insert<'db, F>(
     metrics: &mut BlockstoreInsertionMetrics,
     ws_metrics: &mut WindowServiceMetrics,
     completed_data_sets_sender: Option<&CompletedDataSetsSender>,
+    live_replay_sender: &LiveReplaySender,
+    shred_payload_cache: &mut ShredPayloadCache,
 ) -> Result<()>
 where
     F: Fn(PossibleDuplicateShred),
@@ -190,9 +439,17 @@ where
     const RECV_TIMEOUT: Duration = Duration::from_millis(200);
     let mut shred_receiver_elapsed = Measure::start("shred_receiver_elapsed");
     let mut shreds = verified_receiver.recv_timeout(RECV_TIMEOUT)?;
+    // When this batch reached window_service; a data set this call completes
+    // has its `fetch_to_data_set_ready` span split here.
+    let batch_received = Instant::now();
+    solana_metrics::pipeline_metrics::VERIFIED_SHREDS_QUEUE_LENGTH
+        .set(verified_receiver.len() as f64);
     shreds.extend(verified_receiver.try_iter().flatten());
     shred_receiver_elapsed.stop();
     ws_metrics.shred_receiver_elapsed_us += shred_receiver_elapsed.as_us();
+    solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
+        .with_label_values(&["verified_recv_wait"])
+        .observe(shred_receiver_elapsed.as_us() as f64);
     ws_metrics.run_insert_count += 1;
     let handle_shred = |(shred, repair, block_location): (shred::Payload, bool, BlockLocation)| {
         if repair {
@@ -202,7 +459,7 @@ where
         Some((Cow::Owned(shred), repair, block_location))
     };
     let now = Instant::now();
-    let shreds: Vec<_> = thread_pool.install(|| {
+    let shreds: Vec<(Cow<'_, Shred>, bool, BlockLocation)> = thread_pool.install(|| {
         shreds
             .into_par_iter()
             .with_min_len(32)
@@ -211,6 +468,115 @@ where
     });
     ws_metrics.handle_packets_elapsed_us += now.elapsed().as_micros() as u64;
     ws_metrics.num_shreds_received += shreds.len();
+    solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
+        .with_label_values(&["deserialize"])
+        .observe(now.elapsed().as_micros() as f64);
+
+    // This call's received Original data shreds, and whether each came
+    // through repair. A data shred the blockstore accepts below that is not in
+    // here was rebuilt by erasure recovery. If a batch holds the same shred
+    // twice, the first copy wins, as in the blockstore, which inserts the
+    // first copy it processes and rejects the second as already present.
+    let mut received_data_shreds: HashMap<(Slot, u32), /*is_repaired:*/ bool> =
+        HashMap::with_capacity(shreds.len());
+    for (shred, repair, block_location) in &shreds {
+        if *block_location == BlockLocation::Original && shred.is_data() {
+            received_data_shreds
+                .entry((shred.slot(), shred.index()))
+                .or_insert(*repair);
+        }
+    }
+
+    let store_start = Instant::now();
+    let before_insert_shreds_us = metrics.insert_shreds_elapsed_us;
+    let before_write_batch_us = metrics.write_batch_elapsed_us;
+    let before_recovery_us = metrics.shred_recovery_elapsed_us;
+    let before_insert_lock_us = metrics.insert_lock_elapsed_us;
+    let before_commit_working_sets_us = metrics.commit_working_sets_elapsed_us;
+    let before_index_meta_us = metrics.index_meta_time_us;
+    let before_num_shreds = metrics.num_shreds;
+    let before_num_inserted = metrics.num_inserted;
+
+    // Runs inside `Blockstore`'s insertion call after the in-memory work and
+    // *before* its RocksDB write: decode every data set this call completed
+    // and send it to ReplayStage. That send is also replay's wake-up, so
+    // replay proceeds without waiting for the write. Everything it needs is
+    // either in `accepted` (this call's accepted data shreds, including
+    // erasure-recovered ones) or in `shred_payload_cache` (accepted by an
+    // earlier call).
+    //
+    // If a data set can't be assembled from memory (a sibling shred was
+    // persisted before a restart, or aged out of `shred_payload_cache`),
+    // tell replay to read the rest of that slot from the persisted
+    // blockstore. This is the rare recovery path; the steady state is the
+    // channel. It never marks a slot dead -- a genuinely corrupt data set
+    // surfaces through the normal blockstore read path.
+    //
+    // With partial data-set replay on, this hook only records what it saw;
+    // the partial decoding runs after the insert call returns, outside the
+    // blockstore's insert lock.
+    let partial_data_set_replay = shred_payload_cache.partial_data_set_replay();
+    let mut partial_accepted: BTreeMap<Slot, Vec<u32>> = BTreeMap::new();
+    let mut partial_completed: HashMap<Slot, Vec<u32>> = HashMap::new();
+    let mut before_write = |completed: &[CompletedDataSetInfo],
+                            accepted: &[(Slot, u32, shred::Payload)]| {
+        for (slot, index, payload) in accepted {
+            let origin = match received_data_shreds.get(&(*slot, *index)) {
+                Some(false) => ShredOrigin::Turbine,
+                Some(true) => ShredOrigin::Repair,
+                None => ShredOrigin::Recovered,
+            };
+            shred_payload_cache.insert(*slot, *index, payload.clone(), origin);
+            if partial_data_set_replay {
+                partial_accepted.entry(*slot).or_default().push(*index);
+            }
+        }
+        for info in completed {
+            if info.location != BlockLocation::Original {
+                continue;
+            }
+            if partial_data_set_replay {
+                partial_completed
+                    .entry(info.slot)
+                    .or_default()
+                    .push(info.indices.start);
+            }
+            let decoded = shred_payload_cache
+                .get_contiguous(info.slot, &info.indices)
+                .and_then(|(payloads, origin)| {
+                    Blockstore::decode_completed_data_set_from_payloads(payloads)
+                        .map(|component| (component, origin))
+                });
+            match decoded {
+                Some((component, origin)) => {
+                    let _ = live_replay_sender.send(LiveReplayMessage::Entries {
+                        slot: info.slot,
+                        indices: info.indices.clone(),
+                        component,
+                        slot_full: info.slot_full,
+                    });
+                    let tracker = &solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY;
+                    tracker.mark_data_set_ready(info.slot, info.indices.start);
+                    tracker.mark_data_set_completed(
+                        info.slot,
+                        info.indices.start,
+                        batch_received,
+                        origin.as_label(),
+                    );
+                }
+                None => {
+                    warn!(
+                        "completed data set {:?} of slot {} not assembled from memory; replay \
+                         will read this slot from the blockstore",
+                        info.indices, info.slot
+                    );
+                    let _ = live_replay_sender
+                        .send(LiveReplayMessage::ReplayFromBlockstore { slot: info.slot });
+                }
+            }
+        }
+    };
+
     let completed_data_sets = blockstore.insert_shreds_at_location_handle_duplicate(
         shreds,
         false, // is_trusted
@@ -219,7 +585,61 @@ where
         write_batch,
         &handle_duplicate,
         metrics,
+        Some(&mut before_write),
     )?;
+
+    for (slot, accepted) in &partial_accepted {
+        // Tags the chunks with the slot's current version; replay only takes
+        // chunks whose tag matches the blockstore's at that time.
+        // 0: the slot holds no shreds (e.g. just cleared), so no version.
+        let generation = blockstore
+            .meta(*slot)
+            .ok()
+            .flatten()
+            .map(|meta| meta.first_shred_timestamp)
+            .filter(|timestamp| *timestamp != 0);
+        let completed = partial_completed
+            .get(slot)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        shred_payload_cache.send_partial_entries(
+            *slot,
+            generation,
+            accepted,
+            completed,
+            live_replay_sender,
+        );
+    }
+
+    let blockstore_store_us = &solana_metrics::pipeline_metrics::BLOCKSTORE_STORE_DURATION_US;
+    blockstore_store_us
+        .with_label_values(&["total"])
+        .observe(store_start.elapsed().as_micros() as f64);
+    blockstore_store_us
+        .with_label_values(&["insert_shreds"])
+        .observe((metrics.insert_shreds_elapsed_us - before_insert_shreds_us) as f64);
+    blockstore_store_us
+        .with_label_values(&["write_batch"])
+        .observe((metrics.write_batch_elapsed_us - before_write_batch_us) as f64);
+    blockstore_store_us
+        .with_label_values(&["recovery"])
+        .observe((metrics.shred_recovery_elapsed_us - before_recovery_us) as f64);
+    blockstore_store_us
+        .with_label_values(&["insert_lock"])
+        .observe((metrics.insert_lock_elapsed_us - before_insert_lock_us) as f64);
+    blockstore_store_us
+        .with_label_values(&["commit_working_sets"])
+        .observe((metrics.commit_working_sets_elapsed_us - before_commit_working_sets_us) as f64);
+    blockstore_store_us
+        .with_label_values(&["index_meta"])
+        .observe((metrics.index_meta_time_us - before_index_meta_us) as f64);
+    let insert_shreds_total = &solana_metrics::pipeline_metrics::BLOCKSTORE_INSERT_SHREDS_TOTAL;
+    insert_shreds_total
+        .with_label_values(&["received"])
+        .inc_by((metrics.num_shreds - before_num_shreds) as u64);
+    insert_shreds_total
+        .with_label_values(&["inserted"])
+        .inc_by(metrics.num_inserted - before_num_inserted);
 
     if let Some(sender) = completed_data_sets_sender {
         sender.try_send(completed_data_sets)?;
@@ -232,6 +652,7 @@ pub struct WindowServiceChannels {
     pub verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     pub retransmit_sender: EvictingSender<Vec<shred::Payload>>,
     pub completed_data_sets_sender: Option<CompletedDataSetsSender>,
+    pub live_replay_sender: LiveReplaySender,
     pub duplicate_slots_sender: DuplicateSlotSender,
     pub repair_service_channels: RepairServiceChannels,
     pub block_id_repair_channels: BlockIdRepairChannels,
@@ -242,6 +663,7 @@ impl WindowServiceChannels {
         verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
         retransmit_sender: EvictingSender<Vec<shred::Payload>>,
         completed_data_sets_sender: Option<CompletedDataSetsSender>,
+        live_replay_sender: LiveReplaySender,
         duplicate_slots_sender: DuplicateSlotSender,
         repair_service_channels: RepairServiceChannels,
         block_id_repair_channels: BlockIdRepairChannels,
@@ -250,6 +672,7 @@ impl WindowServiceChannels {
             verified_receiver,
             retransmit_sender,
             completed_data_sets_sender,
+            live_replay_sender,
             duplicate_slots_sender,
             repair_service_channels,
             block_id_repair_channels,
@@ -285,6 +708,7 @@ impl WindowService {
             verified_receiver,
             retransmit_sender,
             completed_data_sets_sender,
+            live_replay_sender,
             duplicate_slots_sender,
             repair_service_channels,
             block_id_repair_channels,
@@ -331,6 +755,7 @@ impl WindowService {
             verified_receiver,
             duplicate_sender,
             completed_data_sets_sender,
+            live_replay_sender,
             retransmit_sender,
         );
 
@@ -377,6 +802,7 @@ impl WindowService {
         verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
         check_duplicate_sender: Sender<PossibleDuplicateShred>,
         completed_data_sets_sender: Option<CompletedDataSetsSender>,
+        live_replay_sender: LiveReplaySender,
         retransmit_sender: EvictingSender<Vec<shred::Payload>>,
     ) -> JoinHandle<()> {
         let reed_solomon_cache = ReedSolomonCache::default();
@@ -408,6 +834,23 @@ impl WindowService {
                 );
                 let mut pinnable_slice = blockstore.new_pinnable_slice();
                 let mut write_batch = blockstore.get_write_batch();
+                // Partial data-set replay: replay a data set's leading entries
+                // before all its shreds arrive. Off unless explicitly enabled.
+                let partial_data_set_replay =
+                    std::env::var("AGAVE_PARTIAL_DATA_SET_REPLAY").is_ok_and(|value| value == "1");
+                solana_metrics::pipeline_metrics::PARTIAL_DATA_SET_REPLAY_ENABLED
+                    .set(if partial_data_set_replay { 1.0 } else { 0.0 });
+                if partial_data_set_replay {
+                    warn!(
+                        "partial data-set replay enabled (AGAVE_PARTIAL_DATA_SET_REPLAY=1): \
+                         replay may start on a data set before all its shreds arrive. Keep \
+                         this off on voting nodes."
+                    );
+                }
+                // 64 slots is deliberately generous: this is the ONLY source live
+                // replay has for a completed data set's content, so a data set whose
+                // payloads are evicted before it completes gets its slot marked dead.
+                let mut shred_payload_cache = ShredPayloadCache::new(64, partial_data_set_replay);
 
                 while !exit.load(Ordering::Relaxed) {
                     shred_recovery_context.maybe_update(sharable_banks.root());
@@ -423,6 +866,8 @@ impl WindowService {
                         &mut metrics,
                         &mut ws_metrics,
                         completed_data_sets_sender.as_ref(),
+                        &live_replay_sender,
+                        &mut shred_payload_cache,
                     ) {
                         ws_metrics.record_error(&e);
                         if Self::should_exit_on_error(e) {
@@ -476,7 +921,10 @@ mod test {
         super::*,
         crossbeam_channel::bounded,
         rand::Rng,
-        solana_entry::entry::{Entry, create_ticks},
+        solana_entry::{
+            block_component::ParsedBlockComponent,
+            entry::{Entry, EntryView, create_ticks},
+        },
         solana_gossip::contact_info::ContactInfo,
         solana_hash::Hash,
         solana_keypair::Keypair,
@@ -526,6 +974,350 @@ mod test {
             .expect("Expect successful processing of shred");
 
         assert_eq!(blockstore.get_slot_entries(0, 0).unwrap(), original_entries);
+    }
+
+    #[test]
+    fn test_shred_payload_cache_data_set_origin() {
+        let mut cache = ShredPayloadCache::new(2, false);
+        let payload = |byte: u8| shred::Payload::from(vec![byte]);
+        cache.insert(5, 0, payload(0), ShredOrigin::Turbine);
+        cache.insert(5, 1, payload(1), ShredOrigin::Repair);
+        cache.insert(5, 2, payload(2), ShredOrigin::Turbine);
+
+        let (payloads, origin) = cache.get_contiguous(5, &(0..3)).unwrap();
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(origin, ShredOrigin::Repair);
+        assert_eq!(
+            cache.get_contiguous(5, &(0..1)).unwrap().1,
+            ShredOrigin::Turbine
+        );
+
+        cache.insert(5, 3, payload(3), ShredOrigin::Recovered);
+        assert_eq!(
+            cache.get_contiguous(5, &(1..4)).unwrap().1,
+            ShredOrigin::Recovered
+        );
+        // A missing index means the data set can't be assembled.
+        assert!(cache.get_contiguous(5, &(3..5)).is_none());
+    }
+
+    #[test]
+    fn test_run_insert_tags_shred_origins() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let keypair = Keypair::new();
+        let (slot, parent) = (1, 0);
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let entries = create_ticks(10, 0, Hash::default());
+        let (data_shreds, coding_shreds) = shredder.entries_to_merkle_shreds_for_tests(
+            &keypair,
+            &entries,
+            true, // is_last_in_slot
+            Hash::new_from_array(rand::rng().random()),
+            0, // next_shred_index
+            0, // next_code_index
+            &ReedSolomonCache::default(),
+            &mut ProcessShredsStats::default(),
+        );
+        assert!(data_shreds.len() >= 3);
+        assert!(coding_shreds.len() >= data_shreds.len());
+
+        // Data shred 0 never arrives, so erasure recovery rebuilds it; data
+        // shred 1 arrives through repair; everything else through turbine.
+        let missing = data_shreds[0].index();
+        let repaired = data_shreds[1].index();
+        let batch: Vec<_> = data_shreds[1..]
+            .iter()
+            .map(|shred| (shred.payload().clone(), shred.index() == repaired))
+            .chain(
+                coding_shreds
+                    .iter()
+                    .map(|shred| (shred.payload().clone(), false)),
+            )
+            .map(|(payload, repair)| (payload, repair, BlockLocation::Original))
+            .collect();
+        let (verified_sender, verified_receiver) = unbounded();
+        verified_sender.send(batch).unwrap();
+
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (retransmit_sender, _retransmit_receiver) = EvictingSender::new_bounded(1024);
+        let mut shred_recovery_context = ShredRecoveryContext::new(
+            ReedSolomonCache::default(),
+            retransmit_sender,
+            bank_forks.read().unwrap().root_bank(),
+            0, // shred_version
+        );
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let (live_replay_sender, live_replay_receiver) = unbounded();
+        let mut shred_payload_cache = ShredPayloadCache::new(4, false);
+        run_insert(
+            &thread_pool,
+            &verified_receiver,
+            &blockstore,
+            &mut shred_recovery_context,
+            &mut pinnable_slice,
+            &mut write_batch,
+            |_| {},
+            &mut BlockstoreInsertionMetrics::default(),
+            &mut WindowServiceMetrics::default(),
+            None,
+            &live_replay_sender,
+            &mut shred_payload_cache,
+        )
+        .unwrap();
+
+        let origins = &shred_payload_cache.payloads[&slot];
+        assert_eq!(origins[&missing].1, ShredOrigin::Recovered);
+        assert_eq!(origins[&repaired].1, ShredOrigin::Repair);
+        for shred in &data_shreds[2..] {
+            assert_eq!(origins[&shred.index()].1, ShredOrigin::Turbine);
+        }
+        // The slot's data set completed in this call and went to replay.
+        assert!(live_replay_receiver.try_iter().count() > 0);
+    }
+
+    /// Data shreds of one data set for slot 1: six entries of six transfers
+    /// each (so transactions span shred boundaries), then a tick.
+    fn transfer_data_set_shreds(keypair: &Keypair) -> Vec<Shred> {
+        let mut hash = Hash::new_unique();
+        let mut entries: Vec<Entry> = (0..6u64)
+            .map(|i| {
+                let transactions = (0..6u64)
+                    .map(|j| {
+                        solana_system_transaction::transfer(
+                            &Keypair::new(),
+                            &solana_pubkey::Pubkey::new_unique(),
+                            i * 10 + j + 1,
+                            Hash::default(),
+                        )
+                    })
+                    .collect();
+                solana_entry::entry::next_entry_mut(&mut hash, 1, transactions)
+            })
+            .collect();
+        entries.push(solana_entry::entry::next_entry_mut(&mut hash, 1, vec![]));
+        Shredder::new(1, 0, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                keypair,
+                &entries,
+                false, // is_last_in_slot
+                Hash::new_from_array(rand::rng().random()),
+                0, // next_shred_index
+                0, // next_code_index
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            )
+            .0
+    }
+
+    /// One `run_insert` call on `batch`, received through turbine.
+    fn run_insert_for_tests(
+        blockstore: &Blockstore,
+        bank_forks: &RwLock<BankForks>,
+        batch: &[Shred],
+        shred_payload_cache: &mut ShredPayloadCache,
+        live_replay_sender: &LiveReplaySender,
+    ) {
+        let (verified_sender, verified_receiver) = unbounded();
+        verified_sender
+            .send(
+                batch
+                    .iter()
+                    .map(|shred| (shred.payload().clone(), false, BlockLocation::Original))
+                    .collect(),
+            )
+            .unwrap();
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (retransmit_sender, _retransmit_receiver) = EvictingSender::new_bounded(1024);
+        let mut shred_recovery_context = ShredRecoveryContext::new(
+            ReedSolomonCache::default(),
+            retransmit_sender,
+            bank_forks.read().unwrap().root_bank(),
+            0, // shred_version
+        );
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        run_insert(
+            &thread_pool,
+            &verified_receiver,
+            blockstore,
+            &mut shred_recovery_context,
+            &mut pinnable_slice,
+            &mut write_batch,
+            |_| {},
+            &mut BlockstoreInsertionMetrics::default(),
+            &mut WindowServiceMetrics::default(),
+            None,
+            live_replay_sender,
+            shred_payload_cache,
+        )
+        .unwrap();
+    }
+
+    fn entry_batch(component: ParsedBlockComponent) -> Vec<EntryView<bytes::Bytes>> {
+        match component {
+            ParsedBlockComponent::EntryBatch(entries) => entries,
+            ParsedBlockComponent::BlockMarker(_) => panic!("expected EntryBatch"),
+        }
+    }
+
+    #[test]
+    fn test_run_insert_sends_partial_entries_then_the_completed_data_set() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let shreds = transfer_data_set_shreds(&Keypair::new());
+        assert!(shreds.len() > 3);
+        let full = entry_batch(
+            Blockstore::decode_completed_data_set_from_payloads(
+                shreds.iter().map(|shred| shred.payload().clone()).collect(),
+            )
+            .unwrap(),
+        );
+
+        let (live_replay_sender, live_replay_receiver) = unbounded();
+        let mut cache = ShredPayloadCache::new(4, true);
+        // Every shred but the data set's last, one insert call each.
+        for shred in &shreds[..shreds.len() - 1] {
+            run_insert_for_tests(
+                &blockstore,
+                &bank_forks,
+                std::slice::from_ref(shred),
+                &mut cache,
+                &live_replay_sender,
+            );
+        }
+        let generation = blockstore.meta(1).unwrap().unwrap().first_shred_timestamp;
+        let mut partial = vec![];
+        for message in live_replay_receiver.try_iter() {
+            let LiveReplayMessage::PartialEntries {
+                slot,
+                start,
+                generation: message_generation,
+                first_entry,
+                entries,
+            } = message
+            else {
+                panic!("expected only partial entries before the data set completes");
+            };
+            assert_eq!(
+                (slot, start, message_generation, first_entry),
+                (1, 0, generation, partial.len())
+            );
+            partial.extend(entries);
+        }
+        assert!(!partial.is_empty());
+        assert!(partial.len() < full.len());
+        for (early, completed) in partial.iter().zip(&full) {
+            assert_eq!(early.num_hashes, completed.num_hashes);
+            assert_eq!(early.hash, completed.hash);
+            assert_eq!(early.transactions.len(), completed.transactions.len());
+            for (early_tx, completed_tx) in early.transactions.iter().zip(&completed.transactions) {
+                assert_eq!(early_tx.data(), completed_tx.data());
+            }
+        }
+
+        // The last shred completes the data set, which is sent whole.
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            std::slice::from_ref(shreds.last().unwrap()),
+            &mut cache,
+            &live_replay_sender,
+        );
+        let messages: Vec<_> = live_replay_receiver.try_iter().collect();
+        assert_eq!(messages.len(), 1);
+        let LiveReplayMessage::Entries {
+            slot: 1,
+            ref indices,
+            ..
+        } = messages[0]
+        else {
+            panic!("expected the completed data set");
+        };
+        assert_eq!(*indices, 0..shreds.len() as u32);
+        // The completed data set's decoder is gone (the next data set, which
+        // starts right after it, may already have one).
+        assert!(
+            !cache.partial.as_ref().unwrap()[&1]
+                .decoders
+                .contains_key(&0)
+        );
+    }
+
+    #[test]
+    fn test_run_insert_sends_no_partial_entries_when_disabled() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let shreds = transfer_data_set_shreds(&Keypair::new());
+        let (live_replay_sender, live_replay_receiver) = unbounded();
+        let mut cache = ShredPayloadCache::new(4, false);
+        for shred in &shreds[..shreds.len() - 1] {
+            run_insert_for_tests(
+                &blockstore,
+                &bank_forks,
+                std::slice::from_ref(shred),
+                &mut cache,
+                &live_replay_sender,
+            );
+        }
+        assert_eq!(live_replay_receiver.try_iter().count(), 0);
+        assert!(cache.partial.is_none());
+    }
+
+    #[test]
+    fn test_no_partial_entries_for_a_slot_cleared_and_received_again() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let version_a = transfer_data_set_shreds(&Keypair::new());
+        let version_b = transfer_data_set_shreds(&Keypair::new());
+        let (live_replay_sender, live_replay_receiver) = unbounded();
+        let mut cache = ShredPayloadCache::new(4, true);
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            &version_a[..3],
+            &mut cache,
+            &live_replay_sender,
+        );
+        live_replay_receiver.try_iter().for_each(drop);
+
+        // Replay purges the slot (e.g. a duplicate block) and another version
+        // arrives. `first_shred_timestamp` has millisecond resolution.
+        blockstore.clear_unconfirmed_slot(1);
+        thread::sleep(Duration::from_millis(5));
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            &version_b[..2],
+            &mut cache,
+            &live_replay_sender,
+        );
+        assert_eq!(live_replay_receiver.try_iter().count(), 0);
+        let state = &cache.partial.as_ref().unwrap()[&1];
+        assert!(state.disabled);
+        assert!(state.decoders.is_empty());
+        // Only the new version's shreds stay cached.
+        let cached = &cache.payloads[&1];
+        assert_eq!(cached.len(), 2);
+        for shred in &version_b[..2] {
+            assert_eq!(cached[&shred.index()].0, *shred.payload());
+        }
     }
 
     #[test]

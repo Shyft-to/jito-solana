@@ -1,6 +1,7 @@
 svm/tests/example-programs/*/Cargo.lock
 farf/
 target/
+platform-tools-sdk/
 /solana-release/
 /solana-release.tar.bz2
 /solana-metrics/
@@ -49,3 +50,5 @@ log-*/
 **/cargo-*-bpf-child-script-*.sh
 
 .env
+# Local-only docs (not tracked)
+/docs/
