@@ -49,6 +49,7 @@ use {
         entry_notifier_service::EntryNotification,
         genesis_utils::{create_genesis_config, create_genesis_config_with_leader},
         get_tmp_ledger_path, get_tmp_ledger_path_auto_delete,
+        live_replay_entries::{LiveReplayEntries, LiveReplayMessage},
         shred::{ProcessShredsStats, Shred, Shredder},
     },
     solana_net_utils::SocketAddrSpace,
@@ -178,7 +179,36 @@ impl ProcessActiveBanksContext {
             replay_mode: ForkReplayMode::Serial,
             replay_verification_worker_pool,
             migration_status,
+            live_replay_entries: LiveReplayEntries::default(),
         }
+    }
+}
+
+/// Stand-in for what `window_service` does in production: hands the entries
+/// already persisted in `blockstore` for `slot` to the live replay queue.
+/// Undecodable data degrades to replaying the slot from the blockstore.
+fn feed_live_replay_entries_from_blockstore(
+    context: &ProcessActiveBanksContext,
+    blockstore: &Blockstore,
+    slot: Slot,
+) {
+    match blockstore.get_slot_component_views_with_shred_info(slot, 0, true) {
+        Ok((components, ranges, slot_full)) => {
+            let last = components.len().saturating_sub(1);
+            for (i, (component, indices)) in components.into_iter().zip(ranges).enumerate() {
+                context
+                    .live_replay_entries
+                    .push(LiveReplayMessage::Entries {
+                        slot,
+                        indices,
+                        component,
+                        slot_full: slot_full && i == last,
+                    });
+            }
+        }
+        Err(_) => context
+            .live_replay_entries
+            .push(LiveReplayMessage::ReplayFromBlockstore { slot }),
     }
 }
 
@@ -1078,6 +1108,8 @@ fn test_dead_fork_entry_deserialize_failure() {
             .unwrap()
     });
 
+    // window_service can't decode this data set, so replay reads the slot
+    // from the blockstore, whose normal path reports the real error.
     assert_matches!(
         res,
         Err(BlockstoreProcessorError::FailedToLoadEntries(
@@ -1217,6 +1249,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         let shreds = entries_to_test_shreds(&entries, slot, bank.parent_slot(), true, 0);
         blockstore.insert_shreds(shreds, false).unwrap();
         let cluster_info = cluster_info_for_tests();
+        feed_live_replay_entries_from_blockstore(&process_active_banks_context, &blockstore, slot);
 
         ReplaySlotFromBlockstore {
             is_slot_dead: false,
@@ -1634,6 +1667,11 @@ where
             replay_vote_sender,
         );
         let cluster_info = cluster_info_for_tests();
+        feed_live_replay_entries_from_blockstore(
+            &process_active_banks_context,
+            &blockstore,
+            bank1.slot(),
+        );
         let res = ReplayStage::replay_blockstore_into_bank(
             cluster_info.my_shred_version(),
             &process_active_banks_context,
@@ -2902,7 +2940,7 @@ fn test_clear_slots_clears_status_cache_for_removed_bank() {
     assert!(bank_forks.read().unwrap().get(1).is_none());
     assert!(bank1.get_signature_status(&transfer_signature).is_some());
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None, None).unwrap();
 
     assert!(bank1.get_signature_status(&transfer_signature).is_none());
 }
@@ -2942,6 +2980,7 @@ fn test_clear_slots_propagates_transaction_status_disconnect() {
                 &mut progress,
                 &mut Vec::new(),
                 Some((&transaction_status_sender, source, purge_input)),
+                None,
             ),
             Err(ReplayStageError::PurgeTransactionHistory { slot: 1, .. })
         );
@@ -3018,6 +3057,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &LiveReplayEntries::default(),
     )
     .unwrap();
 
@@ -3035,6 +3075,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &LiveReplayEntries::default(),
     )
     .unwrap();
 
@@ -3120,6 +3161,7 @@ fn test_purge_unconfirmed_duplicate_slot() {
         &root_bank,
         &bank_forks,
         &blockstore,
+        &LiveReplayEntries::default(),
     );
     for i in 5..=7 {
         assert!(bank_forks.read().unwrap().get(i).is_none());
@@ -3160,6 +3202,7 @@ fn test_purge_unconfirmed_duplicate_slot() {
         &root_bank,
         &bank_forks,
         &blockstore,
+        &LiveReplayEntries::default(),
     );
     for i in 4..=6 {
         assert!(bank_forks.read().unwrap().get(i).is_none());
@@ -3183,6 +3226,7 @@ fn test_purge_unconfirmed_duplicate_slot() {
         &root_bank,
         &bank_forks,
         &blockstore,
+        &LiveReplayEntries::default(),
     );
     for i in 1..=6 {
         assert!(bank_forks.read().unwrap().get(i).is_none());
@@ -3250,6 +3294,7 @@ fn test_purge_unconfirmed_duplicate_slots_and_reattach() {
         &root_bank,
         &bank_forks,
         &blockstore,
+        &LiveReplayEntries::default(),
     );
     for slot in &[3, 5, 6, 7] {
         assert!(bank_forks.read().unwrap().get(*slot).is_none());
@@ -3652,6 +3697,61 @@ fn test_update_parent_tower_gated() {
 
     assert!(progress.get(&slot).is_some());
     assert!(bank_forks.read().unwrap().get(slot).is_some());
+}
+
+#[test]
+fn test_child_bank_replay_start_fills_parent_block_id_written_after_freeze() {
+    // Live replay can freeze a parent before its block id reaches the blockstore. The child
+    // must defer while the block id is missing and chain once it lands, not defer forever.
+    let ReplayBlockstoreComponents {
+        blockstore,
+        vote_simulator,
+        ..
+    } = replay_blockstore_components(Some(tr(0) / tr(2)), 1, None::<GenerateVotes>);
+    let migration_status = post_migration_status_for_tests();
+
+    // Slot 1 has nothing in the blockstore yet; re-point slot 2's meta at it.
+    let (parent_slot, child_slot) = (1, 2);
+    // A fresh replayed bank: `set_block_id` is write-once, so the forks' bank can't be reset.
+    let bank0 = vote_simulator.bank_forks.read().unwrap().get(0).unwrap();
+    let parent_bank = Bank::new_from_parent(bank0, SlotLeader::default(), parent_slot);
+    assert!(parent_bank.should_replay_from_blockstore());
+    assert_eq!(parent_bank.block_id(), None);
+
+    let parent_block_id = Hash::new_unique();
+    let mut meta = blockstore.meta(child_slot).unwrap().unwrap();
+    meta.parent_slot = Some(parent_slot);
+    meta.parent_block_id = parent_block_id;
+    blockstore.put_meta(child_slot, &meta).unwrap();
+
+    // Block id not written yet.
+    assert!(matches!(
+        child_bank_replay_start(
+            &blockstore,
+            &parent_bank,
+            parent_slot,
+            child_slot,
+            &migration_status,
+        ),
+        ChildBankReplayStart::Defer
+    ));
+    assert_eq!(parent_bank.block_id(), None);
+
+    // The write lands.
+    blockstore
+        .set_double_merkle_root(parent_slot, BlockLocation::Original, parent_block_id)
+        .unwrap();
+    assert!(matches!(
+        child_bank_replay_start(
+            &blockstore,
+            &parent_bank,
+            parent_slot,
+            child_slot,
+            &migration_status,
+        ),
+        ChildBankReplayStart::FromStart
+    ));
+    assert_eq!(parent_bank.block_id(), Some(BlockId::from(parent_block_id)));
 }
 
 #[test]
@@ -4852,6 +4952,7 @@ fn test_dump_then_repair_correct_slots() {
         &dumped_slots_sender,
         &Pubkey::new_unique(),
         leader_schedule_cache,
+        &LiveReplayEntries::default(),
     );
     assert_eq!(should_be_dumped, dumped_slots_receiver.recv().ok().unwrap());
 
@@ -4971,6 +5072,7 @@ fn setup_vote_then_rollback(
         &dumped_slots_sender,
         &Pubkey::new_unique(),
         leader_schedule_cache,
+        &LiveReplayEntries::default(),
     );
 
     // Check everything was purged properly
@@ -6365,6 +6467,7 @@ fn test_dumped_slot_not_causing_panic() {
         &dumped_slots_sender,
         my_pubkey,
         &leader_schedule_cache,
+        &LiveReplayEntries::default(),
     );
     assert_eq!(
         dumped_slots_receiver.recv_timeout(Duration::from_secs(1)),
@@ -6448,6 +6551,7 @@ fn test_dump_own_slots_fails() {
         &dumped_slots_sender,
         my_pubkey,
         leader_schedule_cache,
+        &LiveReplayEntries::default(),
     );
 }
 

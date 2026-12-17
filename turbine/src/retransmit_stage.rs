@@ -459,6 +459,9 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
     }
     total_timer.stop();
     stats.total_time = total_timer.as_us();
+    solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
+        .with_label_values(&["retransmit"])
+        .observe(total_timer.as_us() as f64);
     // If receiver has been dropped, retransmission has already completed and only these per-job
     // stats are lost. The worker has no recovery to perform.
     let _ = context.stats_sender.try_send(stats);

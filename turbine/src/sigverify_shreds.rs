@@ -45,6 +45,7 @@ const DEDUPER_RESET_CYCLE: Duration = Duration::from_secs(5 * 60);
 /// In case of legitimate sigverify traffic sigverify stage keeps up with fetch stage and processes
 /// one packet batch per iteration. If a backlog accumulates, this limits each iteration to
 /// `SIGVERIFY_SHRED_BATCH_SIZE` batches, each up to `PACKETS_PER_BATCH` shreds.
+/// Default for `--shred-sigverify-batch-size`; the validator can override it.
 const SIGVERIFY_SHRED_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 #[allow(clippy::enum_variant_names)]
@@ -167,6 +168,7 @@ struct BatchResult {
 
 struct ShredSigverifyWorkers {
     pool: ResultWorkerPool<BatchJob, BatchResult>,
+    batch_size: NonZeroUsize,
 }
 
 impl ShredSigverifyWorkers {
@@ -176,6 +178,7 @@ impl ShredSigverifyWorkers {
         deduper: Arc<Deduper<2, [u8]>>,
         bank_forks: Arc<RwLock<BankForks>>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
+        batch_size: NonZeroUsize,
     ) -> Self {
         // Keep a cheap lock-free handle to the current working bank.
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
@@ -188,10 +191,10 @@ impl ShredSigverifyWorkers {
         };
 
         let config = WorkerPoolConfig {
-            job_queue_capacity: SIGVERIFY_SHRED_BATCH_SIZE,
+            job_queue_capacity: batch_size,
             ..WorkerPoolConfig::new("solSvrfyShred", num_workers)
         };
-        let pool = ResultWorkerPool::spawn(config, SIGVERIFY_SHRED_BATCH_SIZE, |_worker_id| {
+        let pool = ResultWorkerPool::spawn(config, batch_size, |_worker_id| {
             let ctx = worker_context.clone();
             move |job: BatchJob| {
                 let BatchJob {
@@ -204,7 +207,7 @@ impl ShredSigverifyWorkers {
         })
         .expect("failed to spawn shred sigverify workers");
 
-        Self { pool }
+        Self { pool, batch_size }
     }
 
     fn process_batches(&self, packets: &mut Vec<PacketBatch>, self_pubkey: &Pubkey) -> WorkerStats {
@@ -213,8 +216,8 @@ impl ShredSigverifyWorkers {
         }
 
         debug_assert!(
-            packets.len() <= SIGVERIFY_SHRED_BATCH_SIZE.get(),
-            "run_shred_sigverify collects one batch plus at most SIGVERIFY_SHRED_BATCH_SIZE - 1 \
+            packets.len() <= self.batch_size.get(),
+            "run_shred_sigverify collects one batch plus at most sigverify_batch_size - 1 \
              additional batches"
         );
 
@@ -257,7 +260,10 @@ pub fn spawn_shred_sigverify(
     verified_sender: Sender<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     repair_nonce_location_lookup: Arc<RepairNonceLocationLookup>,
     num_sigverify_threads: NonZeroUsize,
+    sigverify_batch_size: usize,
 ) -> JoinHandle<()> {
+    let sigverify_batch_size =
+        NonZeroUsize::new(sigverify_batch_size).unwrap_or(SIGVERIFY_SHRED_BATCH_SIZE);
     let mut stats = ShredSigVerifyStats::new(Instant::now());
 
     let sigverify_cache = Arc::new(RwLock::new(LruCache::new(SIGVERIFY_LRU_CACHE_CAPACITY)));
@@ -273,11 +279,12 @@ pub fn spawn_shred_sigverify(
         deduper.clone(),
         bank_forks.clone(),
         leader_schedule_cache.clone(),
+        sigverify_batch_size,
     );
 
     let run_shred_sigverify = move || {
         let mut rng = rand::rng();
-        let mut shred_buffer = Vec::with_capacity(SIGVERIFY_SHRED_BATCH_SIZE.get());
+        let mut shred_buffer = Vec::with_capacity(sigverify_batch_size.get());
 
         loop {
             if deduper.maybe_reset(&mut rng, DEDUPER_FALSE_POSITIVE_RATE, DEDUPER_RESET_CYCLE) {
@@ -296,6 +303,7 @@ pub fn spawn_shred_sigverify(
                 repair_nonce_location_lookup.as_ref(),
                 &mut stats,
                 &mut shred_buffer,
+                sigverify_batch_size,
             ) {
                 Ok(()) => (),
                 Err(ShredSigverifyError::RecvTimeout) => (),
@@ -322,6 +330,7 @@ fn run_shred_sigverify(
     repair_nonce_location_lookup: &RepairNonceLocationLookup,
     stats: &mut ShredSigVerifyStats,
     shred_buffer: &mut Vec<PacketBatch>,
+    sigverify_batch_size: NonZeroUsize,
 ) -> Result<(), ShredSigverifyError> {
     const RECV_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -331,7 +340,7 @@ fn run_shred_sigverify(
 
     for packets in shred_fetch_receiver
         .try_iter()
-        .take(SIGVERIFY_SHRED_BATCH_SIZE.get() - 1)
+        .take(sigverify_batch_size.get() - 1)
     {
         stats.num_packets += packets.len();
         shred_buffer.push(packets);
@@ -343,8 +352,13 @@ fn run_shred_sigverify(
     stats.num_batches += shred_buffer.len();
     stats.num_discards_pre += count_discards(shred_buffer);
 
+    // Dedup, signature verification and retransmitter resigning all run per
+    // batch on the worker pool, so they are timed together.
     let worker_stats = workers.process_batches(shred_buffer, self_pubkey);
     stats.worker_stats.accumulate(worker_stats);
+    solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
+        .with_label_values(&["sign"])
+        .observe(now.elapsed().as_micros() as f64);
 
     stats.verify_micros += now.elapsed().as_micros() as u64;
 
@@ -629,6 +643,7 @@ mod tests {
             deduper,
             bank_forks,
             leader_schedule_cache,
+            SIGVERIFY_SHRED_BATCH_SIZE,
         )
     }
 

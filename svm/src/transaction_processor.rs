@@ -81,6 +81,42 @@ use {
 /// A list of log messages emitted during a transaction
 pub type TransactionLogMessages = Vec<String>;
 
+thread_local! {
+    /// Set while this thread runs a speculative (early, never committed)
+    /// execution. See `with_speculative_execution`.
+    static SPECULATIVE_EXECUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` as a speculative execution on the current thread.
+///
+/// While it runs, `TransactionBatchProcessor` never loads programs: a program
+/// that is not already in the global program cache aborts the whole batch with
+/// `TransactionError::ProgramCacheHitMaxLimit` instead of being loaded (no
+/// cooperative loading task is started and no other thread's load is waited
+/// for), and the end-of-batch global program cache eviction is skipped.
+///
+/// The previous value of the flag is restored when `f` returns or unwinds.
+///
+/// The flag is per thread. `f` must not block on a work-stealing pool shared
+/// with real execution (e.g. a rayon `install`/`join` on replay's pool): a real
+/// job stolen by this thread while it waits would run with the flag set, and a
+/// program cache miss would then abort a batch that must be committed.
+pub fn with_speculative_execution<R>(f: impl FnOnce() -> R) -> R {
+    struct RestoreOnDrop(bool);
+    impl Drop for RestoreOnDrop {
+        fn drop(&mut self) {
+            SPECULATIVE_EXECUTION.set(self.0);
+        }
+    }
+    let _restore = RestoreOnDrop(SPECULATIVE_EXECUTION.replace(true));
+    f()
+}
+
+/// Whether the current thread is inside `with_speculative_execution`.
+pub fn is_speculative_execution() -> bool {
+    SPECULATIVE_EXECUTION.get()
+}
+
 /// The output of the transaction batch processor's
 /// `load_and_execute_sanitized_transactions` method.
 pub struct LoadAndExecuteSanitizedTransactionsOutput {
@@ -762,9 +798,12 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         // ProgramCache entries. Note that loaded_missing is deliberately defined, so that there's
         // still at least one other batch, which will evict the program cache, even after the
         // occurrences of cooperative loading.
+        //
+        // Speculative executions never change the global program cache.
         if replenish_program_cache
             && (program_cache_for_tx_batch.loaded_missing
                 || program_cache_for_tx_batch.merged_modified)
+            && !is_speculative_execution()
         {
             // NOTE: this is a percentage; do not set above 100.
             const SHRINK_LOADED_PROGRAMS_TO_PERCENTAGE: Percent = 90;
@@ -1015,6 +1054,26 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         if missing_programs.is_empty() {
             // Nothing to load, so skip the global cache and fork graph locks.
             // Program-cache hit/miss counters are unchanged for empty work.
+            return;
+        }
+        if is_speculative_execution() {
+            // Speculative executions never load programs: either everything is
+            // already cached, or the whole batch is aborted (the caller turns
+            // `hit_max_limit` into `ProgramCacheHitMaxLimit` for every
+            // transaction).
+            let all_cached = self
+                .global_program_cache
+                .read()
+                .unwrap()
+                .extract_without_loading(
+                    &mut missing_programs,
+                    program_cache_for_tx_batch,
+                    program_runtime_environment_for_execution,
+                );
+            if !all_cached {
+                *program_cache_for_tx_batch = ProgramCacheForTxBatch::new(self.slot);
+                program_cache_for_tx_batch.hit_max_limit = true;
+            }
             return;
         }
         let mut count_hits_and_misses = true;
@@ -3807,6 +3866,135 @@ mod tests {
             assert_eq!(global_program_cache.stats.hits.load(Ordering::Relaxed), 0);
             assert_eq!(global_program_cache.stats.misses.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn test_speculative_execution_flag_is_restored() {
+        assert!(!is_speculative_execution());
+        let inside = with_speculative_execution(|| {
+            // Nested use keeps the flag set until the outermost call returns.
+            with_speculative_execution(is_speculative_execution) && is_speculative_execution()
+        });
+        assert!(inside);
+        assert!(!is_speculative_execution());
+
+        // Also restored when the closure unwinds.
+        let panicked = catch_panic(|| {
+            with_speculative_execution(|| panic!("speculative panic"));
+        });
+        assert_eq!(panicked.as_deref(), Some("speculative panic"));
+        assert!(!is_speculative_execution());
+    }
+
+    #[test_case(false; "program not cached")]
+    #[test_case(true; "program cached")]
+    fn test_replenish_program_cache_speculative_never_loads(already_cached: bool) {
+        const BATCH_SLOT: u64 = 200;
+        const DEPLOYMENT_SLOT: u64 = 10;
+
+        let mock_bank = MockBankCallback::default();
+        let account_loader = (&mock_bank).into();
+        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
+        let batch_processor =
+            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let environment = batch_processor.program_runtime_environment_for_epoch(0);
+        let program_id = Pubkey::new_unique();
+        store_loader_v3_program(
+            &mock_bank,
+            &program_id,
+            DEPLOYMENT_SLOT,
+            &load_test_program(),
+        );
+        let keys = [program_id];
+
+        if already_cached {
+            // A normal (non-speculative) execution loads it first.
+            let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(BATCH_SLOT);
+            batch_processor.replenish_program_cache(
+                &account_loader,
+                filter_executable_program_accounts(
+                    &mock_bank,
+                    &program_cache_for_tx_batch,
+                    keys.iter(),
+                ),
+                &environment,
+                &mut program_cache_for_tx_batch,
+                &mut ExecuteTimings::default(),
+                true,
+                true,
+            );
+            assert!(program_cache_for_tx_batch.loaded_missing);
+            batch_processor
+                .global_program_cache
+                .write()
+                .unwrap()
+                .stats
+                .reset();
+        }
+
+        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(BATCH_SLOT);
+        let missing_programs = filter_executable_program_accounts(
+            &mock_bank,
+            &program_cache_for_tx_batch,
+            keys.iter(),
+        );
+        assert_eq!(missing_programs.len(), 1);
+        with_speculative_execution(|| {
+            batch_processor.replenish_program_cache(
+                &account_loader,
+                missing_programs,
+                &environment,
+                &mut program_cache_for_tx_batch,
+                &mut ExecuteTimings::default(),
+                false,
+                true,
+            )
+        });
+
+        // Never a load, so never a cache miss to count or a load to report.
+        assert!(!program_cache_for_tx_batch.loaded_missing);
+        let global_program_cache = batch_processor.global_program_cache.read().unwrap();
+        assert_eq!(global_program_cache.stats.misses.load(Ordering::Relaxed), 0);
+        assert_eq!(global_program_cache.stats.hits.load(Ordering::Relaxed), 0);
+        let slot_versions = global_program_cache.get_slot_versions_for_tests(&program_id);
+        if already_cached {
+            // Found in the cache: usable, batch not aborted.
+            assert!(!program_cache_for_tx_batch.hit_max_limit);
+            let entry = program_cache_for_tx_batch.find(&program_id).unwrap();
+            assert!(matches!(entry.program, ProgramCacheEntryType::Loaded(_)));
+            assert_eq!(slot_versions.len(), 1);
+        } else {
+            // Not cached: the batch is aborted, and the global cache is left
+            // without any entry for the program.
+            assert!(program_cache_for_tx_batch.hit_max_limit);
+            assert!(program_cache_for_tx_batch.find(&program_id).is_none());
+            assert!(slot_versions.is_empty());
+        }
+        drop(global_program_cache);
+
+        // A later normal execution still loads it (no stale loading task was
+        // left behind by the speculative one, so this does not block).
+        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(BATCH_SLOT);
+        batch_processor.replenish_program_cache(
+            &account_loader,
+            filter_executable_program_accounts(
+                &mock_bank,
+                &program_cache_for_tx_batch,
+                keys.iter(),
+            ),
+            &environment,
+            &mut program_cache_for_tx_batch,
+            &mut ExecuteTimings::default(),
+            true,
+            true,
+        );
+        assert!(matches!(
+            program_cache_for_tx_batch
+                .find(&program_id)
+                .unwrap()
+                .program,
+            ProgramCacheEntryType::Loaded(_)
+        ));
     }
 
     #[test]

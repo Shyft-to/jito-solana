@@ -173,6 +173,7 @@ impl AccountsUpdateNotifierImpl {
         if plugin_manager.plugins().next().is_none() {
             return;
         }
+        let notify_start = std::time::Instant::now();
         for plugin in plugin_manager.plugins() {
             if !plugin.account_data_notifications_enabled() {
                 continue;
@@ -201,6 +202,9 @@ impl AccountsUpdateNotifierImpl {
                 }
             }
         }
+        solana_metrics::pipeline_metrics::GEYSER_NOTIFY_DURATION_US
+            .with_label_values(&["account_update"])
+            .observe(notify_start.elapsed().as_micros() as f64);
     }
 }
 

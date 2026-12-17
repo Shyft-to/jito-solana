@@ -1,6 +1,7 @@
 svm/tests/example-programs/*/Cargo.lock
 farf/
 target/
+platform-tools-sdk/
 /solana-release/
 /solana-release.tar.bz2
 /solana-metrics/
@@ -49,4 +50,7 @@ log-*/
 
 # download-test-vectors.sh artifacts
 /fd-vectors/
+
+# Local-only docs (not tracked)
+/docs/
 .env

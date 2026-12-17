@@ -428,6 +428,14 @@ pub fn execute(
         bind_addresses.active()
     };
 
+    let shred_fetch_coalesce_us = value_t_or_exit!(matches, "shred_fetch_coalesce_us", u64);
+    let shred_sigverify_batch_size =
+        value_t_or_exit!(matches, "shred_sigverify_batch_size", usize);
+
+    let metrics_listen_addr = matches
+        .value_of("metrics_listen_address")
+        .map(|addr| solana_net_utils::parse_host_port(addr).expect("invalid metrics_listen_address"));
+
     let contact_debug_interval = value_t_or_exit!(matches, "contact_debug_interval", u64);
 
     let restricted_repair_only_mode = matches.is_present("restricted_repair_only_mode");
@@ -571,6 +579,9 @@ pub fn execute(
                 // https://github.com/solana-labs/solana/issues/12250
             )
         }),
+        metrics_listen_addr,
+        shred_fetch_coalesce_us,
+        shred_sigverify_batch_size,
         pubsub_config: run_args.pub_sub_config,
         voting_disabled,
         wait_for_supermajority: value_t!(matches, "wait_for_supermajority", Slot).ok(),

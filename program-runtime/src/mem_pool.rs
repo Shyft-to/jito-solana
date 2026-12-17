@@ -6,9 +6,61 @@ use {
     solana_sbpf::{aligned_memory::AlignedMemory, ebpf::HOST_ALIGN, vm::CallFrame},
     std::{
         array,
+        cell::Cell,
         ops::{Deref, DerefMut},
+        time::Instant,
     },
 };
+
+/// Cumulative counts and time of returning VM memory to the pool on one
+/// thread, i.e. the zeroing [`Reset`] does in [`VmMemoryPool::put_stack`] and
+/// [`VmMemoryPool::put_heap`]. Only puts that kept (and so zeroed) the memory
+/// are counted. Read as before/after deltas around work done on the same
+/// thread; see [`thread_vm_memory_reset_metrics`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmMemoryResetMetrics {
+    /// Stacks returned and zeroed: one per VM execution, CPI callees included.
+    pub stacks_reset: u64,
+    /// Nanoseconds spent in `put_stack` for those stacks.
+    pub stack_reset_ns: u64,
+    /// Heaps returned and zeroed.
+    pub heaps_reset: u64,
+    /// Nanoseconds spent in `put_heap` for those heaps.
+    pub heap_reset_ns: u64,
+}
+
+impl VmMemoryResetMetrics {
+    const ZERO: Self = Self {
+        stacks_reset: 0,
+        stack_reset_ns: 0,
+        heaps_reset: 0,
+        heap_reset_ns: 0,
+    };
+}
+
+thread_local! {
+    // Kept apart from the thread's `VmMemoryPool` so that reading it never
+    // creates a pool on a thread that runs no VM.
+    static VM_MEMORY_RESET_METRICS: Cell<VmMemoryResetMetrics> =
+        const { Cell::new(VmMemoryResetMetrics::ZERO) };
+}
+
+/// This thread's cumulative [`VmMemoryResetMetrics`]. `None` only if the
+/// thread-local cannot be accessed, which is not expected: it is a
+/// const-initialized `Cell` without a destructor.
+pub fn thread_vm_memory_reset_metrics() -> Option<VmMemoryResetMetrics> {
+    VM_MEMORY_RESET_METRICS.try_with(Cell::get).ok()
+}
+
+/// Adds the time since `started` to this thread's reset metrics via `update`.
+fn record_reset(started: Instant, update: impl FnOnce(&mut VmMemoryResetMetrics, u64)) {
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let _ = VM_MEMORY_RESET_METRICS.try_with(|metrics| {
+        let mut current = metrics.get();
+        update(&mut current, elapsed_ns);
+        metrics.set(current);
+    });
+}
 
 trait Reset {
     fn reset(&mut self, len: usize);
@@ -135,7 +187,15 @@ impl VmMemoryPool {
 
     pub fn put_stack(&mut self, stack: AlignedMemory<{ HOST_ALIGN }>) -> bool {
         let len = stack.len();
-        self.stack.put(stack, len)
+        let started = Instant::now();
+        let kept = self.stack.put(stack, len);
+        if kept {
+            record_reset(started, |metrics, elapsed_ns| {
+                metrics.stacks_reset = metrics.stacks_reset.saturating_add(1);
+                metrics.stack_reset_ns = metrics.stack_reset_ns.saturating_add(elapsed_ns);
+            });
+        }
+        kept
     }
 
     pub fn get_heap(&mut self, heap_size: u32) -> AlignedMemory<{ HOST_ALIGN }> {
@@ -152,7 +212,15 @@ impl VmMemoryPool {
                 && heap_size <= MAX_HEAP_FRAME_BYTES as usize
         );
         debug_assert!(mapped_len <= heap_size);
-        self.heap.put(heap, mapped_len.min(heap_size))
+        let started = Instant::now();
+        let kept = self.heap.put(heap, mapped_len.min(heap_size));
+        if kept {
+            record_reset(started, |metrics, elapsed_ns| {
+                metrics.heaps_reset = metrics.heaps_reset.saturating_add(1);
+                metrics.heap_reset_ns = metrics.heap_reset_ns.saturating_add(elapsed_ns);
+            });
+        }
+        kept
     }
 
     pub fn get_call_frames(&mut self) -> CallFrameBuffer {
@@ -195,6 +263,55 @@ mod test {
 
         let heap = pool.get_heap(big);
         assert!(heap.as_slice().iter().all(|byte| *byte == 0));
+    }
+
+    fn stack_size() -> usize {
+        solana_sbpf::vm::get_stack_frame_size().saturating_mul(MAX_CALL_DEPTH)
+    }
+
+    // The metrics are thread-local and each test runs on its own thread, so
+    // the deltas below are exact.
+    #[test]
+    fn test_reset_metrics_count_kept_stack_and_heap_puts() {
+        let mut pool = VmMemoryPool::new();
+        let before = thread_vm_memory_reset_metrics().unwrap();
+
+        let stack = pool.get_stack(stack_size());
+        assert!(pool.put_stack(stack));
+        let after_stack = thread_vm_memory_reset_metrics().unwrap();
+        assert_eq!(
+            after_stack.stacks_reset,
+            before.stacks_reset.saturating_add(1)
+        );
+        // Zeroing the whole 256 KiB stack takes well over one clock tick.
+        assert!(after_stack.stack_reset_ns > before.stack_reset_ns);
+        assert_eq!(after_stack.heaps_reset, before.heaps_reset);
+        assert_eq!(after_stack.heap_reset_ns, before.heap_reset_ns);
+
+        let heap = pool.get_heap(MIN_HEAP_FRAME_BYTES);
+        assert!(pool.put_heap(heap, MIN_HEAP_FRAME_BYTES as usize));
+        let after_heap = thread_vm_memory_reset_metrics().unwrap();
+        assert_eq!(
+            after_heap.heaps_reset,
+            after_stack.heaps_reset.saturating_add(1)
+        );
+        // 32 KiB of zeroing also takes well over one clock tick.
+        assert!(after_heap.heap_reset_ns > after_stack.heap_reset_ns);
+        assert_eq!(after_heap.stacks_reset, after_stack.stacks_reset);
+        assert_eq!(after_heap.stack_reset_ns, after_stack.stack_reset_ns);
+    }
+
+    #[test]
+    fn test_reset_metrics_ignore_puts_into_a_full_pool() {
+        // A new pool is full, so these puts drop the memory without zeroing it.
+        let mut pool = VmMemoryPool::new();
+        let before = thread_vm_memory_reset_metrics().unwrap();
+        assert!(!pool.put_stack(AlignedMemory::zero_filled(stack_size())));
+        assert!(!pool.put_heap(
+            AlignedMemory::zero_filled(MAX_HEAP_FRAME_BYTES as usize),
+            MAX_HEAP_FRAME_BYTES as usize,
+        ));
+        assert_eq!(thread_vm_memory_reset_metrics().unwrap(), before);
     }
 
     #[test]

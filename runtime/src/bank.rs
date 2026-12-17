@@ -1074,6 +1074,7 @@ impl TxExecutionGuard<'_> {
             timings,
             error_counters,
             processing_config,
+            false, // speculative
         )
     }
 
@@ -1612,21 +1613,26 @@ impl Bank {
             },
         );
 
-        report_loaded_programs_stats(
-            &parent
+        #[cfg(feature = "dev-context-only-utils")]
+        parent
+            .transaction_processor
+            .global_program_cache
+            .read()
+            .unwrap()
+            .output_entry_stats();
+        // Take the global program cache's statistics and reset them under one write lock (the
+        // parent and `new` share the cache), so bank creations on other threads can neither
+        // report the same counts again nor lose increments made in between, then report them
+        // with the lock released.
+        let program_cache_stats = std::mem::take(
+            &mut parent
                 .transaction_processor
                 .global_program_cache
-                .read()
-                .unwrap(),
-            parent.slot(),
+                .write()
+                .unwrap()
+                .stats,
         );
-
-        new.transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap()
-            .stats
-            .reset();
+        report_loaded_programs_stats(&program_cache_stats, parent.slot());
 
         new
     }
@@ -3876,6 +3882,20 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// `tx` as replay builds it from an entry (`verify_transaction` with `HashOnly`, as in
+    /// `blockstore_processor`'s replay): signatures aren't checked, and implicit read locks are
+    /// loaded only if this bank's features say so (unlike `ReplayTransaction::from`).
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn replay_transaction_for_tests(
+        &self,
+        tx: Transaction,
+    ) -> Result<RuntimeTransaction<ResolvedTransactionView<bytes::Bytes>>> {
+        let data = wincode::serialize(&VersionedTransaction::from(tx)).unwrap();
+        let view = UnsanitizedTransactionView::try_new_unsanitized(bytes::Bytes::from(data))
+            .map_err(|_| TransactionError::SanitizeFailure)?;
+        self.verify_transaction(view, TransactionVerificationMode::HashOnly)
+    }
+
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -4328,7 +4348,149 @@ impl Bank {
             error_counters,
             processing_config,
             Some(program_cache_for_tx_batch),
+            false, // speculative
         )
+    }
+
+    /// Executes `batch` against this bank without committing it, as a
+    /// speculative (early) execution. The output may later be committed with
+    /// `commit_speculatively_executed_transactions`, once the caller has proven
+    /// that a real execution would have had exactly the same inputs.
+    ///
+    /// Compared to the execution done by replay:
+    /// - programs are never loaded (see
+    ///   `solana_svm::transaction_processor::with_speculative_execution`); a
+    ///   program missing from the program cache makes every result
+    ///   `Err(TransactionError::ProgramCacheHitMaxLimit)`;
+    /// - logs, return data, CPI and balances are recorded per
+    ///   `recording_config` and `log_messages_bytes_limit` (pass replay's to be
+    ///   able to commit the output); transaction logs are not collected and
+    ///   `transaction_debug_keys` are not logged here.
+    ///
+    /// Nothing is stored and nothing is added to the status cache, the
+    /// transaction counters or the global program cache.
+    ///
+    /// Returns `None` if this bank no longer admits transaction execution
+    /// (it is being quiesced). Holds the bank's transaction execution gate for
+    /// the duration of the call, so the bank can't be retired meanwhile.
+    ///
+    /// Caller requirements:
+    /// - must not be called by a thread that already holds a
+    ///   `TxExecutionGuard` for this bank: taking the gate's read lock a second
+    ///   time can deadlock against a concurrent
+    ///   `quiesce_transaction_execution`;
+    /// - `batch` must not hold account locks on this bank (build it with
+    ///   `TransactionBatch::new` and `set_needs_unlock(false)`), otherwise real
+    ///   execution on this bank could fail with `AccountInUse`;
+    /// - pass `timings` separate from replay's, so speculative work is not
+    ///   reported as replay execution time;
+    /// - holding the gate delays `quiesce_transaction_execution` until the
+    ///   batch is done, so keep batches short: e.g. skip transactions with a
+    ///   large compute budget and transactions that invoke a loader (a
+    ///   deploy, upgrade or extend still verifies and compiles the new ELF
+    ///   inside the transaction).
+    pub fn speculatively_load_and_execute_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        recording_config: ExecutionRecordingConfig,
+        log_messages_bytes_limit: Option<usize>,
+        timings: &mut ExecuteTimings,
+    ) -> Option<LoadAndExecuteTransactionsOutput> {
+        debug_assert!(
+            !batch.needs_unlock(),
+            "speculative batches must not hold account locks"
+        );
+        let execution_guard = self.try_enter_transaction_execution()?;
+        let output = solana_svm::transaction_processor::with_speculative_execution(|| {
+            self.do_load_and_execute_transactions(
+                batch,
+                self.max_processing_age(),
+                timings,
+                &mut TransactionErrorMetrics::default(),
+                // Must stay identical to replay's config (see
+                // `do_load_execute_and_commit_transactions_with_pre_commit_callback`),
+                // except for what the caller passes, so a committed output equals
+                // a real execution.
+                TransactionProcessingConfig {
+                    account_overrides: None,
+                    log_messages_bytes_limit,
+                    limit_to_load_programs: false,
+                    recording_config,
+                    drop_on_failure: false,
+                    all_or_nothing: false,
+                    strict_nonce_size_check: false,
+                    drop_noop_transactions: false,
+                    drop_bail_out_transactions: false,
+                },
+                true, // speculative
+            )
+        });
+        drop(execution_guard);
+        Some(output)
+    }
+
+    /// Commits the output of `speculatively_load_and_execute_transactions` for
+    /// `batch`, instead of executing it, the way
+    /// `load_execute_and_commit_transactions_with_pre_commit_callback` commits
+    /// a real execution: logs are collected, `pre_commit_callback` runs, then
+    /// `commit_transactions`.
+    ///
+    /// The CALLER must have proven that executing `batch` now would produce
+    /// exactly `output`: same bank, same recording config and log limit, and
+    /// the same inputs (every loaded account, the program cache state of every
+    /// invoked program). This function only redoes the checks that do not
+    /// depend on accounts: the age, status cache (duplicate) and nonce checks
+    /// are run again and must all pass.
+    ///
+    /// Returns `None`, without committing anything, if the bank no longer
+    /// admits execution or a check fails; the caller must then execute `batch`
+    /// normally (which reports the failure as replay does).
+    pub fn commit_speculatively_executed_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        output: LoadAndExecuteTransactionsOutput,
+        timings: &mut ExecuteTimings,
+        pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
+    ) -> Option<Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)>> {
+        let execution_guard = self.try_enter_transaction_execution()?;
+        let sanitized_txs = batch.sanitized_transactions();
+        if sanitized_txs.len() != output.processing_results.len() {
+            return None;
+        }
+        let check_results = self.check_transactions_before_execution(
+            sanitized_txs,
+            batch.lock_results(),
+            self.max_processing_age(),
+            &mut TransactionErrorMetrics::default(),
+        );
+        if !check_results.iter().all(|result| result.is_ok()) {
+            return None;
+        }
+        let LoadAndExecuteTransactionsOutput {
+            processing_results,
+            processed_counts,
+            balance_collector,
+        } = output;
+        let ((), collect_logs_us) =
+            measure_us!(self.collect_logs(sanitized_txs, &processing_results));
+        timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+
+        if let Err(error) = pre_commit_callback(&processing_results) {
+            return Some(Err(error));
+        }
+
+        let commit_start = std::time::Instant::now();
+        let commit_results = execution_guard.commit_transactions(
+            sanitized_txs,
+            processing_results,
+            &processed_counts,
+            timings,
+        );
+        solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
+            .with_label_values(&["commit"])
+            .observe(commit_start.elapsed().as_micros() as f64);
+        drop(execution_guard);
+        Some(Ok((commit_results, balance_collector)))
     }
 
     fn do_load_and_execute_transactions(
@@ -4338,6 +4500,7 @@ impl Bank {
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
+        speculative: bool,
     ) -> LoadAndExecuteTransactionsOutput {
         self.load_and_execute_transactions_with_program_cache_internal(
             batch,
@@ -4346,9 +4509,11 @@ impl Bank {
             error_counters,
             processing_config,
             None,
+            speculative,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_and_execute_transactions_with_program_cache_internal(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
@@ -4357,6 +4522,7 @@ impl Bank {
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
         program_cache_for_tx_batch: Option<&mut ProgramCacheForTxBatch>,
+        speculative: bool,
     ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
@@ -4423,9 +4589,13 @@ impl Bank {
         // Accumulate the transaction batch execution timings.
         timings.accumulate(&sanitized_output.execute_timings);
 
-        let ((), collect_logs_us) =
-            measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
-        timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        // Speculative results are never committed, so their logs must not be
+        // collected.
+        if !speculative {
+            let ((), collect_logs_us) =
+                measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
+            timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        }
 
         let mut processed_counts = ProcessedTransactionCounts::default();
         let err_count = &mut error_counters.total;
@@ -4435,7 +4605,11 @@ impl Bank {
             .iter()
             .zip(sanitized_txs)
         {
-            if let Some(debug_keys) = &self.transaction_debug_keys {
+            if let Some(debug_keys) = self
+                .transaction_debug_keys
+                .as_ref()
+                .filter(|_| !speculative)
+            {
                 for key in tx.account_keys().iter() {
                     if debug_keys.contains(key) {
                         let result = processing_result.flattened_result();
@@ -4745,6 +4919,10 @@ impl Bank {
                 &maybe_transaction_refs,
                 &processing_results,
             );
+            // Metrics only: a no-op unless this thread enabled the capture.
+            crate::transaction_execution::record_committed_accounts(
+                accounts_to_store.iter().map(|(address, _)| *address),
+            );
 
             let to_store = (self.slot(), accounts_to_store.as_slice());
             self.update_bank_hash_stats(&to_store);
@@ -4789,6 +4967,10 @@ impl Bank {
             ExecuteTimingType::UpdateTransactionStatuses,
             update_transaction_statuses_us,
         );
+
+        // A no-op unless this thread enabled the capture. Kept outside the
+        // measured sections above so it never shows up in their timings.
+        crate::transaction_execution::record_committed_effects(sanitized_txs, &processing_results);
 
         Self::create_commit_results(processing_results)
     }
@@ -4940,6 +5122,8 @@ impl Bank {
         pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
     ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
         let execution_guard = self.try_enter_transaction_execution();
+        let execute_start = std::time::Instant::now();
+        let execute_timings_before = ExecuteTimingsSnapshot::capture(timings);
         let LoadAndExecuteTransactionsOutput {
             processing_results,
             processed_counts,
@@ -4965,11 +5149,16 @@ impl Bank {
         } else {
             Self::cancelled_load_and_execute_tx_batch(batch)
         };
+        solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
+            .with_label_values(&["execute"])
+            .observe(execute_start.elapsed().as_micros() as f64);
+        execute_timings_before.observe_deltas(&ExecuteTimingsSnapshot::capture(timings));
 
         if let Some(pre_commit_callback) = pre_commit_callback {
             let () = pre_commit_callback(&processing_results)?;
         }
 
+        let commit_start = std::time::Instant::now();
         let commit_results = if let Some(execution_guard) = execution_guard.as_ref() {
             execution_guard.commit_transactions(
                 batch.sanitized_transactions(),
@@ -4980,6 +5169,9 @@ impl Bank {
         } else {
             Self::create_commit_results(processing_results)
         };
+        solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
+            .with_label_values(&["commit"])
+            .observe(commit_start.elapsed().as_micros() as f64);
         drop(execution_guard);
         Ok((commit_results, balance_collector))
     }
@@ -6998,7 +7190,15 @@ impl InvokeContextCallback for Bank {
 
 impl AccountLoadCallback for Bank {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        self.get_account(pubkey)
+        // Unified scheduler replay pipeline only: a no-op unless a prefetch was
+        // installed on this thread around the current transaction's execution.
+        let account =
+            crate::transaction_execution::load_account_with_prefetch(self.bank_id, pubkey, || {
+                self.get_account(pubkey)
+            });
+        // Shadow replay only: a no-op unless input capture was started on this thread.
+        crate::transaction_execution::record_loaded_input(pubkey, || account.clone());
+        account
     }
 }
 
@@ -7008,7 +7208,32 @@ impl TransactionProcessingCallback for Bank {
         pubkey: &Pubkey,
         load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
-        self.get_account_if(pubkey, load_filter)
+        let accepted = |account: &AccountSharedData| {
+            load_filter(account.lamports(), account.owner(), account.data().len())
+        };
+        // Shadow replay only (input capture started on this thread): load ONCE without the
+        // filter, through the prefetch as `get_account_shared_data` does, record exactly that
+        // state, and filter it here. Recording a second read instead could record a state this
+        // load never saw (a commit landing in between, or accounts-db's state while the
+        // prefetch served another one), and commit by value would then compare the wrong input.
+        // Same result as the filtered load: both return `None` for a zero-lamport account.
+        if crate::transaction_execution::loaded_inputs_capture_active() {
+            let account = crate::transaction_execution::load_account_with_prefetch(
+                self.bank_id,
+                pubkey,
+                || self.get_account(pubkey),
+            );
+            crate::transaction_execution::record_loaded_input(pubkey, || account.clone());
+            return account.filter(accepted);
+        }
+        // Unified scheduler replay pipeline only: a no-op unless a prefetch was
+        // installed on this thread around the current transaction's execution.
+        crate::transaction_execution::load_account_with_prefetch_if(
+            self.bank_id,
+            pubkey,
+            accepted,
+            || self.get_account_if(pubkey, &load_filter),
+        )
     }
 }
 
@@ -7554,4 +7779,170 @@ pub mod test_utils {
         bank.store_account(pubkey, &account);
         Ok(account.lamports())
     }
+}
+
+/// A snapshot of `ExecuteTimings`' cumulative counters, taken immediately
+/// before and after one `execute` call so the delta for just that call can be
+/// observed as Prometheus histograms -- these counters are Solana's own
+/// pre-existing internal accounting (never reset between calls until some
+/// outer periodic report drains them), so this reuses them rather than adding
+/// new manual timers.
+struct ExecuteTimingsSnapshot {
+    check: u64,
+    validate_fees: u64,
+    load: u64,
+    execute: u64,
+    store: u64,
+    program_cache: u64,
+    filter_executable: u64,
+    collect_balances: u64,
+    collect_logs: u64,
+    update_stakes_cache: u64,
+    update_executors: u64,
+    check_block_limits: u64,
+    detail_serialize: u64,
+    detail_create_vm: u64,
+    detail_execute_inner: u64,
+    detail_deserialize: u64,
+    detail_get_or_create_executor: u64,
+    detail_register_syscalls: u64,
+    detail_load_elf: u64,
+    detail_verify_code: u64,
+    detail_jit_compile: u64,
+    /// This thread's VM memory pool reset counters. The SVM executes a batch
+    /// on the calling thread, so the before/after delta is this call's resets.
+    /// `None` if the thread-local could not be read (not expected: it is a
+    /// const-initialized `Cell` without a destructor).
+    vm_memory: Option<solana_program_runtime::mem_pool::VmMemoryResetMetrics>,
+}
+
+impl ExecuteTimingsSnapshot {
+    fn capture(timings: &ExecuteTimings) -> Self {
+        Self {
+            check: timings.metrics[ExecuteTimingType::CheckUs].0,
+            validate_fees: timings.metrics[ExecuteTimingType::ValidateFeesUs].0,
+            load: timings.metrics[ExecuteTimingType::LoadUs].0,
+            execute: timings.metrics[ExecuteTimingType::ExecuteUs].0,
+            store: timings.metrics[ExecuteTimingType::StoreUs].0,
+            program_cache: timings.metrics[ExecuteTimingType::ProgramCacheUs].0,
+            filter_executable: timings.metrics[ExecuteTimingType::FilterExecutableUs].0,
+            collect_balances: timings.metrics[ExecuteTimingType::CollectBalancesUs].0,
+            collect_logs: timings.metrics[ExecuteTimingType::CollectLogsUs].0,
+            update_stakes_cache: timings.metrics[ExecuteTimingType::UpdateStakesCacheUs].0,
+            update_executors: timings.metrics[ExecuteTimingType::UpdateExecutorsUs].0,
+            check_block_limits: timings.metrics[ExecuteTimingType::CheckBlockLimitsUs].0,
+            detail_serialize: timings.details.serialize_us.0,
+            detail_create_vm: timings.details.create_vm_us.0,
+            detail_execute_inner: timings.details.execute_us.0,
+            detail_deserialize: timings.details.deserialize_us.0,
+            detail_get_or_create_executor: timings.details.get_or_create_executor_us.0,
+            detail_register_syscalls: timings.details.create_executor_register_syscalls_us.0,
+            detail_load_elf: timings.details.create_executor_load_elf_us.0,
+            detail_verify_code: timings.details.create_executor_verify_code_us.0,
+            detail_jit_compile: timings.details.create_executor_jit_compile_us.0,
+            vm_memory: solana_program_runtime::mem_pool::thread_vm_memory_reset_metrics(),
+        }
+    }
+
+    fn observe_deltas(&self, after: &Self) {
+        let phase = &solana_metrics::pipeline_metrics::EXECUTE_PHASE_DURATION_US;
+        phase
+            .with_label_values(&["check"])
+            .observe((after.check - self.check) as f64);
+        phase
+            .with_label_values(&["validate_fees"])
+            .observe((after.validate_fees - self.validate_fees) as f64);
+        phase
+            .with_label_values(&["load"])
+            .observe((after.load - self.load) as f64);
+        phase
+            .with_label_values(&["execute"])
+            .observe((after.execute - self.execute) as f64);
+        phase
+            .with_label_values(&["store"])
+            .observe((after.store - self.store) as f64);
+        phase
+            .with_label_values(&["program_cache"])
+            .observe((after.program_cache - self.program_cache) as f64);
+        phase
+            .with_label_values(&["filter_executable"])
+            .observe((after.filter_executable - self.filter_executable) as f64);
+        phase
+            .with_label_values(&["collect_balances"])
+            .observe((after.collect_balances - self.collect_balances) as f64);
+        phase
+            .with_label_values(&["collect_logs"])
+            .observe((after.collect_logs - self.collect_logs) as f64);
+        phase
+            .with_label_values(&["update_stakes_cache"])
+            .observe((after.update_stakes_cache - self.update_stakes_cache) as f64);
+        phase
+            .with_label_values(&["update_executors"])
+            .observe((after.update_executors - self.update_executors) as f64);
+        phase
+            .with_label_values(&["check_block_limits"])
+            .observe((after.check_block_limits - self.check_block_limits) as f64);
+
+        let detail = &solana_metrics::pipeline_metrics::EXECUTE_DETAIL_DURATION_US;
+        detail
+            .with_label_values(&["serialize"])
+            .observe((after.detail_serialize - self.detail_serialize) as f64);
+        detail
+            .with_label_values(&["create_vm"])
+            .observe((after.detail_create_vm - self.detail_create_vm) as f64);
+        detail
+            .with_label_values(&["execute_inner"])
+            .observe((after.detail_execute_inner - self.detail_execute_inner) as f64);
+        detail
+            .with_label_values(&["deserialize"])
+            .observe((after.detail_deserialize - self.detail_deserialize) as f64);
+        detail
+            .with_label_values(&["get_or_create_executor"])
+            .observe(
+                (after.detail_get_or_create_executor - self.detail_get_or_create_executor) as f64,
+            );
+        detail
+            .with_label_values(&["create_executor_register_syscalls"])
+            .observe((after.detail_register_syscalls - self.detail_register_syscalls) as f64);
+        detail
+            .with_label_values(&["create_executor_load_elf"])
+            .observe((after.detail_load_elf - self.detail_load_elf) as f64);
+        detail
+            .with_label_values(&["create_executor_verify_code"])
+            .observe((after.detail_verify_code - self.detail_verify_code) as f64);
+        detail
+            .with_label_values(&["create_executor_jit_compile"])
+            .observe((after.detail_jit_compile - self.detail_jit_compile) as f64);
+
+        if let Some(deltas) = self.vm_memory_deltas(after) {
+            detail
+                .with_label_values(&["vm_stack_reset"])
+                .observe(deltas.stack_reset_us);
+            detail
+                .with_label_values(&["vm_heap_reset"])
+                .observe(deltas.heap_reset_us);
+            solana_metrics::pipeline_metrics::EXECUTE_VM_CALLS_TOTAL.inc_by(deltas.vm_calls);
+        }
+    }
+
+    /// The VM memory pool reset deltas between `self` and `after`, or `None`
+    /// if either snapshot could not read the thread-local counters.
+    fn vm_memory_deltas(&self, after: &Self) -> Option<VmMemoryDeltas> {
+        let (before, after) = (self.vm_memory?, after.vm_memory?);
+        Some(VmMemoryDeltas {
+            stack_reset_us: after.stack_reset_ns.saturating_sub(before.stack_reset_ns) as f64
+                / 1_000.0,
+            heap_reset_us: after.heap_reset_ns.saturating_sub(before.heap_reset_ns) as f64
+                / 1_000.0,
+            vm_calls: after.stacks_reset.saturating_sub(before.stacks_reset),
+        })
+    }
+}
+
+/// What one `ExecuteTimingsSnapshot` delta reports from the VM memory pool.
+#[derive(Debug, PartialEq)]
+struct VmMemoryDeltas {
+    stack_reset_us: f64,
+    heap_reset_us: f64,
+    vm_calls: u64,
 }

@@ -83,6 +83,18 @@ pub(super) fn child_bank_replay_start(
         return ChildBankReplayStart::Defer;
     }
 
+    // A replayed parent can be frozen before its block id reached the blockstore (see
+    // `ReplayStage::get_block_id_after_write`); fill it in now rather than deferring forever.
+    if parent_slot != 0
+        && parent_bank.block_id().is_none()
+        && parent_bank.should_replay_from_blockstore()
+        && let Some(block_id) = blockstore
+            .get_block_id(parent_slot, migration_status)
+            .expect("Blockstore should not fail")
+    {
+        parent_bank.set_block_id(Some(BlockId::from(block_id)));
+    }
+
     // Genesis doesn't have a block id.
     if parent_slot != 0 && parent_bank.block_id() != Some(BlockId::from(slot_meta.parent_block_id))
     {
@@ -212,6 +224,7 @@ fn try_restart_slot_from_update_parent(
                 TransactionHistoryPurgeInput::ReplayStage,
             )
         }),
+        None,
     )?;
     if let Some(cleared_bank_id) = cleared_bank_id {
         let update_parent = UpdateParentInfo::from_slot_meta(slot, &slot_meta)
@@ -448,6 +461,7 @@ pub(super) fn handle_abandoned_bank(
                     TransactionHistoryPurgeInput::ReplayStage,
                 )
             }),
+        Some(&process_active_banks_context.live_replay_entries),
     )?;
 
     notify_entry_update_parent(
